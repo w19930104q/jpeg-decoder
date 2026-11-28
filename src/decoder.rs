@@ -124,6 +124,10 @@ pub struct Decoder<R> {
     coefficients: Vec<Vec<i16>>,
     // Bitmask of which coefficients has been completely decoded.
     coefficients_finished: [u64; MAX_COMPONENTS],
+    // Per-frequency quantization table values for progressive decoding.
+    // Each scan may use a different quantization table; this stores the
+    // merged quantization values as they were when each frequency was decoded.
+    coefficients_quant_table: Vec<[u16; 64]>,
 
     // Maximum allowed size of decoded image buffer
     decoding_buffer_size_limit: usize,
@@ -149,6 +153,7 @@ impl<R: Read> Decoder<R> {
             psir_data: None,
             coefficients: Vec::new(),
             coefficients_finished: [0; MAX_COMPONENTS],
+            coefficients_quant_table: Vec::new(),
             decoding_buffer_size_limit: usize::MAX,
         }
     }
@@ -409,6 +414,11 @@ impl<R: Read> Decoder<R> {
                                 vec![0; block_count * 64]
                             })
                             .collect();
+                        self.coefficients_quant_table = frame
+                            .components
+                            .iter()
+                            .map(|_| [0u16; 64])
+                            .collect();
                     }
 
                     if frame.coding_process == CodingProcess::Lossless {
@@ -445,8 +455,13 @@ impl<R: Read> Decoder<R> {
                                 if self.coefficients_finished[i] == !0 {
                                     continue;
                                 }
+                                let q_table_index = frame.components[i].quantization_table_index;
+                                let q_table =
+                                    self.quantization_tables[q_table_index].as_ref().unwrap();
                                 for j in scan.spectral_selection.clone() {
                                     self.coefficients_finished[i] |= 1 << j;
+                                    self.coefficients_quant_table[i][j as usize] =
+                                        q_table[j as usize];
                                 }
                                 if self.coefficients_finished[i] == !0 {
                                     *component_finished = true;
@@ -651,9 +666,15 @@ impl<R: Read> Decoder<R> {
                 }
 
                 let quantization_table =
-                    match self.quantization_tables[component.quantization_table_index].clone() {
-                        Some(quantization_table) => quantization_table,
-                        None => continue,
+                    if self.coefficients_quant_table.len() == frame.components.len() {
+                        // Use the merged quantization table that preserves
+                        // per-frequency quantization values from each scan.
+                        Arc::new(self.coefficients_quant_table[i])
+                    } else {
+                        match self.quantization_tables[component.quantization_table_index].clone() {
+                            Some(quantization_table) => quantization_table,
+                            None => continue,
+                        }
                     };
 
                 // Get the worker prepared
@@ -845,22 +866,26 @@ impl<R: Read> Decoder<R> {
         }
 
         // Prepare the worker thread for the work to come.
+        let is_progressive = frame.coding_process == CodingProcess::DctProgressive;
+
         for (i, component) in components.iter().enumerate() {
             if finished[i] {
+                let qt = if is_progressive {
+                    Arc::new(self.coefficients_quant_table[scan.component_indices[i]])
+                } else {
+                    self.quantization_tables[component.quantization_table_index]
+                        .clone()
+                        .unwrap()
+                };
                 let row_data = RowData {
                     index: i,
                     component: component.clone(),
-                    quantization_table: self.quantization_tables
-                        [component.quantization_table_index]
-                        .clone()
-                        .unwrap(),
+                    quantization_table: qt,
                 };
 
                 worker.start(row_data)?;
             }
         }
-
-        let is_progressive = frame.coding_process == CodingProcess::DctProgressive;
         let is_interleaved = components.len() > 1;
         let mut dummy_block = [0i16; 64];
         let mut huffman = HuffmanDecoder::new();
