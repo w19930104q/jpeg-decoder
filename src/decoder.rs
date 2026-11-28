@@ -125,6 +125,11 @@ pub struct Decoder<R> {
     // Bitmask of which coefficients has been completely decoded.
     coefficients_finished: [u64; MAX_COMPONENTS],
 
+    // Tracks whether read_info() was called and frame was set;
+    // used to distinguish the read_info->decode continuation from
+    // a fresh decode after a prior failure.
+    read_info_called: bool,
+
     // Maximum allowed size of decoded image buffer
     decoding_buffer_size_limit: usize,
 }
@@ -149,6 +154,7 @@ impl<R: Read> Decoder<R> {
             psir_data: None,
             coefficients: Vec::new(),
             coefficients_finished: [0; MAX_COMPONENTS],
+            read_info_called: false,
             decoding_buffer_size_limit: usize::MAX,
         }
     }
@@ -263,7 +269,9 @@ impl<R: Read> Decoder<R> {
     ///
     /// If successful, the metadata can be obtained using the `info` method.
     pub fn read_info(&mut self) -> Result<()> {
-        WorkerScope::with(|worker| self.decode_internal(true, worker)).map(|_| ())
+        WorkerScope::with(|worker| self.decode_internal(true, worker)).map(|_| {
+            self.read_info_called = true;
+        })
     }
 
     /// Configure the decoder to scale the image during decoding.
@@ -299,16 +307,40 @@ impl<R: Read> Decoder<R> {
         stop_after_metadata: bool,
         worker_scope: &WorkerScope,
     ) -> Result<Vec<u8>> {
+        // If the metadata has already been read and the caller only asks
+        // for metadata, return immediately — nothing has changed.
         if stop_after_metadata && self.frame.is_some() {
-            // The metadata has already been read.
             return Ok(Vec::new());
-        } else if self.frame.is_none()
-            && (read_u8(&mut self.reader)? != 0xFF
-                || Marker::from_u8(read_u8(&mut self.reader)?) != Some(Marker::SOI))
-        {
-            return Err(Error::Format(
-                "first two bytes are not an SOI marker".to_owned(),
-            ));
+        }
+
+        // If read_info() was called previously and set the frame, skip the
+        // SOI check — this is the normal read_info→decode continuation.
+        // Otherwise, if a previous decode left stale state (frame is Some
+        // but read_info_called is false), reset all decode state so the
+        // next image starts clean.
+        if !stop_after_metadata && self.frame.is_some() && !self.read_info_called {
+            self.frame = None;
+            self.coefficients = Vec::new();
+            self.coefficients_finished = [0; MAX_COMPONENTS];
+            self.quantization_tables = [None, None, None, None];
+            self.dc_huffman_tables = vec![None, None, None, None];
+            self.ac_huffman_tables = vec![None, None, None, None];
+            self.restart_interval = 0;
+            self.adobe_color_transform = None;
+            self.is_jfif = false;
+            self.is_mjpeg = false;
+        }
+
+        self.read_info_called = false;
+
+        if self.frame.is_none() {
+            if read_u8(&mut self.reader)? != 0xFF
+                || Marker::from_u8(read_u8(&mut self.reader)?) != Some(Marker::SOI)
+            {
+                return Err(Error::Format(
+                    "first two bytes are not an SOI marker".to_owned(),
+                ));
+            }
         }
 
         let mut previous_marker = Marker::SOI;
