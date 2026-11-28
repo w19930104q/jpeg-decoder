@@ -127,6 +127,10 @@ pub struct Decoder<R> {
 
     // Maximum allowed size of decoded image buffer
     decoding_buffer_size_limit: usize,
+
+    // Set to true after a successful decode() call, so that a subsequent
+    // decode() can reset state and search for the next SOI in a concatenated stream.
+    decode_completed: bool,
 }
 
 impl<R: Read> Decoder<R> {
@@ -150,6 +154,7 @@ impl<R: Read> Decoder<R> {
             coefficients: Vec::new(),
             coefficients_finished: [0; MAX_COMPONENTS],
             decoding_buffer_size_limit: usize::MAX,
+            decode_completed: false,
         }
     }
 
@@ -302,13 +307,42 @@ impl<R: Read> Decoder<R> {
         if stop_after_metadata && self.frame.is_some() {
             // The metadata has already been read.
             return Ok(Vec::new());
-        } else if self.frame.is_none()
-            && (read_u8(&mut self.reader)? != 0xFF
-                || Marker::from_u8(read_u8(&mut self.reader)?) != Some(Marker::SOI))
-        {
-            return Err(Error::Format(
-                "first two bytes are not an SOI marker".to_owned(),
-            ));
+        }
+
+        // If a previous decode() completed, reset internal state so we can
+        // process the next image in a concatenated stream.
+        if self.decode_completed {
+            self.frame = None;
+            self.dc_huffman_tables = vec![None, None, None, None];
+            self.ac_huffman_tables = vec![None, None, None, None];
+            self.quantization_tables = [None, None, None, None];
+            self.restart_interval = 0;
+            self.adobe_color_transform = None;
+            self.is_jfif = false;
+            self.is_mjpeg = false;
+            self.icc_markers = Vec::new();
+            self.exif_data = None;
+            self.xmp_data = None;
+            self.psir_data = None;
+            self.coefficients = Vec::new();
+            self.coefficients_finished = [0; MAX_COMPONENTS];
+            self.decode_completed = false;
+        }
+
+        if self.frame.is_none() {
+            // Search for the next SOI marker in the stream. This handles
+            // concatenated JPEG streams where trailing data may exist after
+            // the EOI of a previous image and before the SOI of the next.
+            loop {
+                while read_u8(&mut self.reader)? != 0xFF {}
+                let mut byte = read_u8(&mut self.reader)?;
+                while byte == 0xFF {
+                    byte = read_u8(&mut self.reader)?;
+                }
+                if byte == 0xD8 {
+                    break;
+                }
+            }
         }
 
         let mut previous_marker = Marker::SOI;
@@ -609,9 +643,15 @@ impl<R: Read> Decoder<R> {
         let frame = self.frame.as_ref().unwrap();
         let preference = Self::select_worker(frame, PreferWorkerKind::Multithreaded);
 
-        worker_scope.get_or_init_worker(preference, |worker| {
+        let result = worker_scope.get_or_init_worker(preference, |worker| {
             self.decode_planes(worker, planes, planes_u16)
-        })
+        });
+
+        if result.is_ok() {
+            self.decode_completed = true;
+        }
+
+        result
     }
 
     fn decode_planes(
