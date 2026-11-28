@@ -101,7 +101,36 @@ impl HuffmanDecoder {
     }
 
     pub fn take_marker<R: Read>(&mut self, reader: &mut R) -> Result<Option<Marker>> {
-        self.read_bits(reader).map(|_| self.marker.take())
+        self.read_bits(reader)?;
+
+        if self.marker.is_none() {
+            // read_bits may return without detecting a marker when num_bits > 56
+            // at call time (the while-loop body never executes). In that case the
+            // marker bytes FF Dn are still waiting in the stream. Read them
+            // byte-by-byte so that the caller always sees the expected RST marker.
+            loop {
+                let byte = read_u8(reader)?;
+
+                if byte == 0xFF {
+                    let mut next = read_u8(reader)?;
+
+                    // Section B.1.1.2 - skip fill bytes
+                    while next == 0xFF {
+                        next = read_u8(reader)?;
+                    }
+
+                    if next != 0x00 {
+                        self.marker = Some(Marker::from_u8(next).unwrap());
+                        break;
+                    }
+                    // FF 00 is byte-stuffed data, not a marker - keep searching
+                }
+            }
+
+            self.reset();
+        }
+
+        Ok(self.marker.take())
     }
 
     #[inline]
